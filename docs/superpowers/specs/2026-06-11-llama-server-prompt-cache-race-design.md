@@ -41,77 +41,57 @@ Reorder the server task dispatch logic so that idle slots are saved to the host-
 
 This is a **minimal fix** (Option A from brainstorming):
 
-- Move the idle-slot save block earlier in `process_single_task()`.
-- Keep `get_available_slot()`'s own `prompt_save` / `prompt_load` logic unchanged.
+- Keep the idle-slot save/clear block in `process_single_task()` in its existing location (after launch).
+- Inside `get_available_slot()`, persist any *other* idle slots to the host-memory prompt cache **before** the selected slot attempts to load a cached prompt.
+- Keep `get_available_slot()`'s own `prompt_save` / `prompt_load` logic otherwise unchanged.
 - Do **not** change slot selection strategy, Anthropic `cache_control` semantics, or KV shifting behavior.
 
 ## Proposed Change
 
 ### File: `tools/server/server-context.cpp`
 
-Current order inside `process_single_task()` (simplified):
+The current ordering in `process_single_task()` is preserved:
+
+1. `get_available_slot(task)` — selects a slot.
+2. `launch_slot_with_task(...)` — starts the new task.
+3. `cache_idle_slots` loop — saves any idle slots to the prompt cache and clears them when `kv_unified` is enabled.
+
+The race condition is fixed inside `get_available_slot()`. After a slot `ret` has been selected but before `ret` attempts to load from the prompt cache, all *other* non-processing slots with cached tokens are saved to the prompt cache:
 
 ```cpp
-server_slot * slot = id_slot != -1
-    ? get_slot_by_id(id_slot)
-    : get_available_slot(task);
-
-if (!launch_slot_with_task(*slot, std::move(task))) {
-    // error
-}
-
-if (params_base.cache_idle_slots) {
-    for (auto & slot : slots) {
-        if (!slot.is_processing()) {
-            if (slot.prompt_save(*prompt_cache)) {
-                prompt_cache->update();
+        if (ret) {
+            // Before attempting to load a cached prompt for the selected slot,
+            // persist any other idle slots to the host-memory prompt cache.
+            // This prevents a race where a slot that became idle just before
+            // this request arrived has not yet been saved, so the cache lookup
+            // cannot reuse its state.
+            if (params_base.cache_idle_slots && prompt_cache) {
+                for (auto & slot : slots) {
+                    if (&slot != ret && !slot.is_processing() && !slot.prompt.tokens.empty()) {
+                        if (slot.prompt_save(*prompt_cache)) {
+                            prompt_cache->update();
+                        }
+                    }
+                }
             }
-            if (params_base.kv_unified) {
-                slot.prompt_clear(false);
+
+            update_cache = update_cache && prompt_cache;
+
+            // cache prompts only for completion tasks
+            update_cache = update_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
+
+            if (update_cache) {
+                // ... existing prompt_save / prompt_load logic ...
             }
         }
-    }
-}
-```
-
-Proposed order:
-
-```cpp
-if (params_base.cache_idle_slots && prompt_cache) {
-    for (auto & slot : slots) {
-        if (!slot.is_processing()) {
-            if (slot.prompt_save(*prompt_cache)) {
-                prompt_cache->update();
-            }
-            // Clearing is intentionally delayed until after the new task
-            // has selected its slot, to avoid losing in-slot KV that might
-            // still be needed for similarity-based selection.
-        }
-    }
-}
-
-server_slot * slot = id_slot != -1
-    ? get_slot_by_id(id_slot)
-    : get_available_slot(task);
-
-if (!launch_slot_with_task(*slot, std::move(task))) {
-    // error
-}
-
-if (params_base.cache_idle_slots && params_base.kv_unified) {
-    for (auto & slot : slots) {
-        if (!slot.is_processing()) {
-            slot.prompt_clear(false);
-        }
-    }
-}
 ```
 
 Notes:
 
-- The save and clear operations are split: save happens **before** slot selection; clear happens **after** launch (preserving existing KV-unified memory behavior).
-- `get_available_slot()` may still save the selected slot `ret` and attempt to load a better cached prompt. That behavior is preserved.
-- A save failure must not prevent the new task from launching.
+- The selected slot `ret` is intentionally excluded from the pre-load save, preserving the existing behavior that a slot chosen by similarity keeps its in-slot KV and is not cleared/saved before reuse.
+- The post-launch save/clear loop in `process_single_task()` remains unchanged, so KV-unified memory reclamation behavior is preserved.
+- `prompt_cache::alloc` already deduplicates fully-contained prompts, so duplicate writes are harmless.
+- A save failure in the pre-load loop is ignored; the new task still launches.
 
 ## Testing
 
@@ -183,10 +163,10 @@ instead of repeated `selected slot by LRU` with full prompt re-evaluation.
 
 | Risk | Mitigation |
 |---|---|
-| Slight increase in request startup latency because idle slots are saved before slot selection. | The save work was already being done on every new request; it is only moved earlier. If no slots are idle, the overhead is zero. |
-| `prompt_save` failure could block task launch. | The save loop is wrapped so that failures only skip caching; the task still launches. |
-| Double save of the selected slot `ret` (global save + `get_available_slot` save). | `server_prompt_cache::alloc` already deduplicates fully-contained prompts, so duplicate writes are harmless. |
-| Breaking KV-unified memory reclamation. | The clear step remains after `launch_slot_with_task`, preserving original behavior. |
+| Slight increase in request startup latency because other idle slots are saved before the cache load. | The save work was already being done on every new request; it is now done slightly earlier and scoped to slots other than the selected one. If no other slots are idle, the overhead is zero. |
+| `prompt_save` failure could block task launch. | The pre-load save loop ignores failures; the task still launches. |
+| Double save of an idle slot (pre-load save in `get_available_slot` + post-launch save in `process_single_task`). | `server_prompt_cache::alloc` already deduplicates fully-contained prompts, so duplicate writes are harmless. |
+| Breaking similarity-based slot reuse or KV-unified memory reclamation. | The selected slot is excluded from the pre-load save, and the post-launch save/clear loop remains unchanged. |
 
 ## Non-Goals
 
