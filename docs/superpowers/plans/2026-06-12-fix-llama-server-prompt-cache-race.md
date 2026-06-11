@@ -68,173 +68,95 @@ git commit -m "server : tests : add --slot-prompt-similarity support to ServerPr
 
 ---
 
-## Task 2: Reorder idle-slot save before slot selection in `process_single_task()`
+> **Revision note:** During execution, saving *all* idle slots before slot selection in `process_single_task()` caused `test_kv_keep_only_active::test_clear_and_restore` to fail, because the slot about to be reused by similarity was saved/cleared too early. The final implementation instead saves *other* idle slots inside `get_available_slot()` after selection but before the selected slot loads from the cache. This preserves existing similarity-reuse and KV-unified clearing behavior.
+
+## Task 2: Save other idle slots before cache load in `get_available_slot()`
 
 **Files:**
-- Modify: `tools/server/server-context.cpp:2075-2132`
+- Modify: `tools/server/server-context.cpp:1358-1378`
 
-- [ ] **Step 2.1: Read the current block**
+- [ ] **Step 2.1: Read the current `get_available_slot()` cache block**
 
-Current code (lines 2075-2132) is:
-
-```cpp
-                    const int id_slot = task.id_slot;
-                    const int id_task = task.id;
-
-                    server_slot * slot = id_slot != -1 ? get_slot_by_id(id_slot) : get_available_slot(task);
-
-                    //
-                    // slot scheduling logic
-                    //
-
-                    if (slot == nullptr) {
-                        // if no slot is available, we defer this task for processing later
-                        SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
-                        queue_tasks.defer(std::move(task));
-                        break;
-                    }
-
-                    if (slot->is_processing()) {
-                        // if requested slot is unavailable, we defer this task for processing later
-                        SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
-                        queue_tasks.defer(std::move(task));
-                        break;
-                    }
-
-                    if (task.is_parent()) {
-                        // try getting free slots for all child tasks
-                        size_t n_child_tasks = task.child_tasks.size();
-                        std::vector<server_slot *> child_slots = get_free_slots(n_child_tasks, slot->id);
-                        if (child_slots.size() < n_child_tasks) {
-                            SRV_DBG("not enough free slots for child tasks, n_free = %zu, n_children = %zu, defer task, id_task = %d\n", child_slots.size(), n_child_tasks, id_task);
-                            queue_tasks.defer(std::move(task));
-                            break;
-                        }
-                        if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {
-                            SRV_ERR("failed to launch slot with parent task, id_task = %d\n", id_task);
-                            break; // drop the task
-                        }
-                    } else if (!launch_slot_with_task(*slot, std::move(task))) {
-                        SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
-                        break; // drop the task
-                    }
-
-                    if (params_base.cache_idle_slots) {
-                        for (auto & slot : slots) {
-                            if (!slot.is_processing()) {
-                                SLT_INF(slot, "%s", "saving idle slot to prompt cache\n");
-
-                                if (slot.prompt_save(*prompt_cache)) {
-                                    SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-                                    prompt_cache->update();
-                                }
-
-                                if (params_base.kv_unified) {
-                                    // [TAG_IDLE_SLOT_CLEAR]
-                                    slot.prompt_clear(false);
-                                }
-                            }
-                        }
-                    }
-```
-
-- [ ] **Step 2.2: Replace with the reordered block**
-
-The new structure is:
-
-1. Save all idle slots to the prompt cache before selecting a slot.
-2. Select slot and launch task.
-3. Clear KV for idle slots only if `kv_unified` is enabled.
-
-Use `params_base.cache_idle_slots && prompt_cache` for the save guard to avoid touching a null cache pointer.
+Current code (lines 1358-1378) is:
 
 ```cpp
-                    const int id_slot = task.id_slot;
-                    const int id_task = task.id;
+        if (ret) {
+            update_cache = update_cache && prompt_cache;
 
-                    // Save any idle slots to the host-memory prompt cache BEFORE
-                    // selecting a slot for the new task. Otherwise the new task can
-                    // arrive, select a slot by LRU, and find the cache empty even
-                    // though an idle slot's state is about to be saved.
-                    if (params_base.cache_idle_slots && prompt_cache) {
-                        for (auto & slot : slots) {
-                            if (!slot.is_processing()) {
-                                SLT_INF(slot, "%s", "saving idle slot to prompt cache\n");
+            // cache prompts only for completion tasks
+            update_cache = update_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
 
-                                if (slot.prompt_save(*prompt_cache)) {
-                                    SLT_DBG(slot, "%s", "__TEST_TAG_CACHE_IDLE_SLOT__\n");
-                                    prompt_cache->update();
-                                }
-                            }
-                        }
-                    }
+            if (update_cache) {
+                SRV_INF("%s", "updating prompt cache\n");
 
-                    server_slot * slot = id_slot != -1 ? get_slot_by_id(id_slot) : get_available_slot(task);
+                const int64_t t_start = ggml_time_us();
 
-                    //
-                    // slot scheduling logic
-                    //
+                ret->prompt_save(*prompt_cache);
 
-                    if (slot == nullptr) {
-                        // if no slot is available, we defer this task for processing later
-                        SRV_DBG("no slot is available, defer task, id_task = %d\n", id_task);
-                        queue_tasks.defer(std::move(task));
-                        break;
-                    }
+                if (!ret->prompt_load(*prompt_cache, task.tokens)) {
+                    ret->prompt_clear(false);
+                }
 
-                    if (slot->is_processing()) {
-                        // if requested slot is unavailable, we defer this task for processing later
-                        SRV_DBG("requested slot is unavailable, defer task, id_task = %d\n", id_task);
-                        queue_tasks.defer(std::move(task));
-                        break;
-                    }
+                prompt_cache->update();
 
-                    if (task.is_parent()) {
-                        // try getting free slots for all child tasks
-                        size_t n_child_tasks = task.child_tasks.size();
-                        std::vector<server_slot *> child_slots = get_free_slots(n_child_tasks, slot->id);
-                        if (child_slots.size() < n_child_tasks) {
-                            SRV_DBG("not enough free slots for child tasks, n_free = %zu, n_children = %zu, defer task, id_task = %d\n", child_slots.size(), n_child_tasks, id_task);
-                            queue_tasks.defer(std::move(task));
-                            break;
-                        }
-                        if (!launch_slots_with_parent_task(*slot, child_slots, std::move(task))) {
-                            SRV_ERR("failed to launch slot with parent task, id_task = %d\n", id_task);
-                            break; // drop the task
-                        }
-                    } else if (!launch_slot_with_task(*slot, std::move(task))) {
-                        SRV_ERR("failed to launch slot with task, id_task = %d\n", id_task);
-                        break; // drop the task
-                    }
+                SRV_INF("prompt cache update took %.2f ms\n", (ggml_time_us() - t_start) / 1000.0);
+            }
+        }
 
-                    // With unified KV, idle slots were saved above but their in-memory
-                    // KV must still be cleared to free memory for the active slots.
-                    // This is intentionally done AFTER launch so the new task can reuse
-                    // the in-slot KV via similarity selection before it is discarded.
-                    if (params_base.cache_idle_slots && params_base.kv_unified) {
-                        for (auto & slot : slots) {
-                            if (!slot.is_processing()) {
-                                // [TAG_IDLE_SLOT_CLEAR]
-                                slot.prompt_clear(false);
-                            }
-                        }
-                    }
+        return ret;
 ```
 
-- [ ] **Step 2.3: Build llama-server**
+- [ ] **Step 2.2: Insert the pre-load save for other idle slots**
+
+Add a loop right after `if (ret) {` and before the existing `update_cache` logic. This loop saves every idle slot *except* the selected one, so their state is available in the host-memory cache when `ret->prompt_load()` runs.
+
+```cpp
+        if (ret) {
+            // Before attempting to load a cached prompt for the selected slot,
+            // persist any other idle slots to the host-memory prompt cache.
+            // This prevents a race where a slot that became idle just before
+            // this request arrived has not yet been saved, so the cache lookup
+            // cannot reuse its state.
+            if (params_base.cache_idle_slots && prompt_cache) {
+                for (auto & slot : slots) {
+                    if (&slot != ret && !slot.is_processing() && !slot.prompt.tokens.empty()) {
+                        if (slot.prompt_save(*prompt_cache)) {
+                            prompt_cache->update();
+                        }
+                    }
+                }
+            }
+
+            update_cache = update_cache && prompt_cache;
+
+            // cache prompts only for completion tasks
+            update_cache = update_cache && task.type == SERVER_TASK_TYPE_COMPLETION;
+
+            if (update_cache) {
+                // ... existing prompt_save / prompt_load logic ...
+            }
+        }
+
+        return ret;
+```
+
+- [ ] **Step 2.3: Leave `process_single_task()` unchanged**
+
+The post-launch save/clear loop in `process_single_task()` (around lines 2116-2132) must remain exactly as it is, to preserve KV-unified memory reclamation and the `__TEST_TAG_CACHE_IDLE_SLOT__` log tag used by existing tests.
+
+- [ ] **Step 2.4: Build llama-server**
 
 ```bash
-cmake -B build
-cmake --build build --config Release -j --target llama-server
+cmake --build D:/code/llama.cpp/build-x64-windows-msvc-release --config Release -j --target llama-server
 ```
 
-Expected: `build/bin/Release/llama-server.exe` (Windows) or `build/bin/llama-server` (Unix) is produced without errors.
+Expected: `llama-server.exe` is produced without errors.
 
-- [ ] **Step 2.4: Commit**
+- [ ] **Step 2.5: Commit**
 
 ```bash
 git add tools/server/server-context.cpp
-git commit -m "server : save idle slots to prompt cache before slot selection"
+git commit -m "server : save other idle slots before cache load in get_available_slot"
 ```
 
 ---
