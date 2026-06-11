@@ -1356,6 +1356,21 @@ private:
         }
 
         if (ret) {
+            // Before attempting to load a cached prompt for the selected slot,
+            // persist any other idle slots to the host-memory prompt cache.
+            // This prevents a race where a slot that became idle just before
+            // this request arrived has not yet been saved, so the cache lookup
+            // cannot reuse its state.
+            if (params_base.cache_idle_slots && prompt_cache) {
+                for (auto & slot : slots) {
+                    if (&slot != ret && !slot.is_processing() && !slot.prompt.tokens.empty()) {
+                        if (slot.prompt_save(*prompt_cache)) {
+                            prompt_cache->update();
+                        }
+                    }
+                }
+            }
+
             update_cache = update_cache && prompt_cache;
 
             // cache prompts only for completion tasks
