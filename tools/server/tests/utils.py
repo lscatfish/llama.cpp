@@ -504,6 +504,13 @@ class ServerPreset:
         server.n_slots = 2
         server.n_predict = 64
         server.seed = 42
+        # Allow running tests offline with a local model file (e.g. when
+        # llama-server is built without HTTPS support).
+        if "LLAMA_TEST_MODEL_PATH" in os.environ:
+            server.model_hf_repo = None
+            server.model_hf_file = None
+            server.model_file = os.environ["LLAMA_TEST_MODEL_PATH"]
+            server.offline = True
         return server
 
     @staticmethod
